@@ -141,6 +141,14 @@ class PtcgGalleryAppTests(unittest.TestCase):
                 return color
         return ""
 
+    def _write_nicknames(self, *rows):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["商品编号", "卡牌编号", "卡牌名称", "昵称", "显示昵称"])
+        for row in rows:
+            sheet.append(row)
+        workbook.save(self.data_dir / "nicknames.xlsx")
+
     def _create_test_app(self, rows: list[list[object]]):
         temp_dir = tempfile.TemporaryDirectory()
         root = Path(temp_dir.name)
@@ -246,6 +254,21 @@ class PtcgGalleryAppTests(unittest.TestCase):
         response = client.get("/api/search?q=SM-P超级球")
         payload = response.get_json()
         self.assertEqual([item["cardName"] for item in payload["items"]], ["超级球·8强", "超级球·冠军"])
+
+    def test_mission_cards_use_promo_display_codes(self):
+        rows = [
+            ["任务活动", "MISSION10", "369/SV-P", "啃果虫", "宝可梦", "基础", "", "草", "C", "H", 1, "", ""],
+        ]
+        temp_dir, _, client = self._create_test_app(rows)
+        self.addCleanup(temp_dir.cleanup)
+
+        for query in ("sv-p-369", "MISSION10-369"):
+            with self.subTest(query=query):
+                response = client.get("/api/search", query_string={"q": query})
+                self.assertEqual(response.status_code, 200)
+                item, = response.get_json()["items"]
+                self.assertEqual(item["displayProductCode"], "SV-P-369")
+                self.assertEqual(item["displayCode"], "SV-P-369")
 
     def test_search_can_filter_by_multiple_regulations_and_list_options(self):
         rows = [
@@ -448,6 +471,56 @@ class PtcgGalleryAppTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["cardName"], "神奇糖果·64强")
         self.assertEqual(items[0]["displayProductCode"], "2025广州64强糖")
+
+    def test_catalog_upload_refreshes_nicknames_for_existing_and_new_cards(self):
+        card_id = self._find_card_id(self.client, "小火龙", "小火龙")
+        self._write_nicknames(("CSM1aC", "002", "小火龙", "旧昵称", 1))
+        with self.client.session_transaction() as session:
+            session["is_admin"] = True
+        self.assertEqual(self.client.post("/api/nicknames/reload").status_code, 200)
+
+        self._write_nicknames(
+            ("CSM1aC", "002", "小火龙", "火龙宝宝", 1),
+            ("CSM9aC", "099", "小火龙", "特别版火龙", 0),
+        )
+        rows = self._build_rows(include_same_name_duplicate=True)
+        upload_path = self.data_dir / "新卡表.xlsx"
+        self._create_catalog_excel(upload_path, [rows[0], rows[-1]])
+        with upload_path.open("rb") as upload:
+            response = self.client.post("/api/import/catalog-upload", data={"file": upload})
+        self.assertEqual(response.status_code, 200)
+        new_card_id, = response.get_json()["newCardIds"]
+
+        existing_card = self.client.get(f"/api/cards/{card_id}").get_json()
+        self.assertEqual(existing_card["nickname"], "火龙宝宝")
+        self.assertTrue(existing_card["showNickname"])
+        new_card = self.client.get(f"/api/cards/{new_card_id}").get_json()
+        self.assertEqual(new_card["nickname"], "特别版火龙")
+        self.assertFalse(new_card["showNickname"])
+
+        (self.data_dir / "nicknames.xlsx").unlink()
+        self.assertEqual(self.client.post("/api/import/catalog-default").status_code, 200)
+        existing_card = self.client.get(f"/api/cards/{card_id}").get_json()
+        self.assertEqual(existing_card["nickname"], "火龙宝宝")
+        self.assertTrue(existing_card["showNickname"])
+
+    def test_restart_reloads_nicknames_from_excel(self):
+        card_id = self._find_card_id(self.client, "小火龙", "小火龙")
+        self._write_nicknames(("CSM1aC", "002", "小火龙", "重启后昵称", 1))
+
+        restarted_app = create_app({
+            "TESTING": True,
+            "ROOT_DIR": str(self.root),
+            "DATABASE": str(self.db_path),
+            "DEFAULT_EXCEL_PATH": str(self.default_excel),
+        })
+        restarted_client = restarted_app.test_client()
+        with restarted_client.session_transaction() as session:
+            session["account_id"] = 1
+            session["account_name"] = "RhymesX"
+        card = restarted_client.get(f"/api/cards/{card_id}").get_json()
+        self.assertEqual(card["nickname"], "重启后昵称")
+        self.assertTrue(card["showNickname"])
 
     def test_exact_code_search_matches_display_style_code(self):
         rows = [
@@ -1195,7 +1268,7 @@ class PtcgGalleryAppTests(unittest.TestCase):
         holdings = self.client.get("/api/holdings").get_json()
         self.assertEqual(holdings["deckNames"], ["多龙", "铝钢龙", "龙柱", "电友"])
 
-    def test_holdings_total_adjust_and_delete_card(self):
+    def test_holdings_total_adjust_and_delete_card_inventory(self):
         create_deck_response = self.client.post(
             "/api/decks",
             json={"name": "仓库测试卡组", "description": "测试", "color": "#446688"},
@@ -1224,11 +1297,19 @@ class PtcgGalleryAppTests(unittest.TestCase):
         self.assertEqual(remove_total.get_json()["freeQuantity"], 0)
         self.assertEqual(remove_total.get_json()["deckQuantity"], 1)
 
+        set_free = self.client.put(f"/api/cards/{card_id}/free-quantity", json={"quantity": 1})
+        self.assertEqual(set_free.status_code, 200)
         delete_response = self.client.delete(f"/api/cards/{card_id}")
         self.assertEqual(delete_response.status_code, 204)
 
-        deleted_card = self.client.get(f"/api/cards/{card_id}")
-        self.assertEqual(deleted_card.status_code, 404)
+        card_response = self.client.get(f"/api/cards/{card_id}")
+        self.assertEqual(card_response.status_code, 200)
+        card = card_response.get_json()
+        self.assertEqual(card["freeQuantity"], 0)
+        self.assertEqual(card["deckQuantity"], 0)
+
+        search_items = self.client.get("/api/search?q=小火龙").get_json()["items"]
+        self.assertIn(card_id, [item["id"] for item in search_items])
 
     def test_inventory_table_page_is_available(self):
         response = self.client.get("/inventory-table")
@@ -1652,6 +1733,22 @@ class DbSplitIntegrationTests(unittest.TestCase):
         self._login_as("RhymesX")
         card_rhymes = self.client.get(f"/api/cards/{card_id}").get_json()
         self.assertEqual(card_rhymes["freeQuantity"], 3)
+
+    def test_delete_card_inventory_preserves_other_accounts(self):
+        self._create_account("Alice", "alice1234")
+        card_id = self._find_card_id(self.client, "小火龙", "小火龙")
+        card_url = f"/api/cards/{card_id}"
+        rhymes_inventory = self.client.put(f"{card_url}/free-quantity", json={"quantity": 3})
+        self.assertEqual(rhymes_inventory.status_code, 200)
+
+        self._login_as("Alice")
+        alice_inventory = self.client.put(f"{card_url}/free-quantity", json={"quantity": 5})
+        self.assertEqual(alice_inventory.status_code, 200)
+        self.assertEqual(self.client.delete(card_url).status_code, 204)
+        self.assertEqual(self.client.get(card_url).get_json()["freeQuantity"], 0)
+
+        self._login_as("RhymesX")
+        self.assertEqual(self.client.get(card_url).get_json()["freeQuantity"], 3)
 
     def test_two_users_have_isolated_decks(self):
         """两个用户各自建卡组，互不可见。"""

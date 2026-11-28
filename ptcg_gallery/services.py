@@ -36,7 +36,7 @@ EXPECTED_HEADERS = {
     "备注": "note",
 }
 EXACT_CODE_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*-\s*([A-Za-z0-9]+)\s*$")
-PROMO_PRODUCT_KEYWORD = "PROMO"
+PROMO_PRODUCT_KEYWORDS = ("PROMO", "MISSION")
 PROMO_NUMBERED_CARD_CODE_PATTERN = re.compile(r"^\s*(\d+)\s*/\s*([A-Za-z]+-[A-Za-z]+)\s*$", re.IGNORECASE)
 PROMO_SERIES_CARD_CODE_PATTERN = re.compile(r"^\s*([A-Za-z]+-[A-Za-z]+)\s*$", re.IGNORECASE)
 PROMO_YEAR_PATTERN = re.compile(r"(20\d{2})")
@@ -484,7 +484,6 @@ class CardRepository:
             self._ensure_account_storage(conn)
             self._normalize_supporter_wording(conn)
             self._normalize_deck_sort_order(conn)
-        self._sync_nicknames()
 
     def _ensure_account_storage(self, conn: sqlite3.Connection):
         account_id = self._ensure_default_account(conn)
@@ -1057,26 +1056,30 @@ class CardRepository:
         finally:
             wb.close()
 
-    def sync_nicknames_to_db(self, nicknames: dict[str, tuple[str, bool]]):
-        """将昵称与显示开关写入 cards 表。"""
-        with self.connect_catalog() as conn:
-            # 先清除旧昵称，再写入新昵称
-            conn.execute("UPDATE cards SET nickname = '', show_nickname = 0, updated_at = CURRENT_TIMESTAMP WHERE nickname != ''")
-            for key, (nick, show) in nicknames.items():
-                parts = key.split("|", 2)
-                if len(parts) != 3:
-                    continue
-                pc, cc, name = parts
-                conn.execute(
-                    "UPDATE cards SET nickname = ?, show_nickname = ?, updated_at = CURRENT_TIMESTAMP WHERE UPPER(product_code) = ? AND UPPER(card_code) = ? AND TRIM(card_name) = ?",
-                    (nick, int(show), pc, cc, name),
-                )
-
-    def _sync_nicknames(self):
+    def reload_nicknames(self) -> int:
         """从 Excel 加载昵称并同步到数据库。"""
         nicknames = self.load_nicknames_from_excel()
         if nicknames:
-            self.sync_nicknames_to_db(nicknames)
+            with self.connect_catalog() as conn:
+                self._sync_nicknames_to_db(conn, nicknames)
+        return len(nicknames)
+
+    def _sync_nicknames_to_db(self, conn: sqlite3.Connection, nicknames: dict[str, tuple[str, bool]]) -> None:
+        cards_table = self._catalog_cards_table(conn)
+        conn.execute(
+            f"UPDATE {cards_table} SET nickname = '', show_nickname = 0, updated_at = CURRENT_TIMESTAMP "
+            "WHERE nickname != '' OR show_nickname != 0"
+        )
+        for key, (nick, show) in nicknames.items():
+            parts = key.split("|", 2)
+            if len(parts) != 3:
+                continue
+            pc, cc, name = parts
+            conn.execute(
+                f"UPDATE {cards_table} SET nickname = ?, show_nickname = ?, updated_at = CURRENT_TIMESTAMP "
+                "WHERE UPPER(product_code) = ? AND UPPER(card_code) = ? AND TRIM(card_name) = ?",
+                (nick, int(show), pc, cc, name),
+            )
 
     def list_invite_codes(self) -> dict[str, Any]:
         """列出所有未使用的邀请码及其过期时间。"""
@@ -2038,22 +2041,11 @@ class CardRepository:
         return self.get_card(card_id)
 
     def delete_card(self, card_id: int):
-        for account_db_path in sorted(Path(self.accounts_dir).glob("*.db")):
-            account_conn = self._connect_sqlite(account_db_path)
-            try:
-                account_conn.execute("DELETE FROM free_inventory WHERE card_id = ?", (card_id,))
-                account_conn.execute("DELETE FROM deck_cards WHERE card_id = ?", (card_id,))
-                account_conn.execute("DELETE FROM holdings_card_orders WHERE card_id = ?", (card_id,))
-                account_conn.commit()
-            except Exception:
-                account_conn.rollback()
-                raise
-            finally:
-                account_conn.close()
-
-        with self.connect_catalog() as conn:
+        with self.connect_current_account() as conn:
             self._ensure_card_exists(conn, card_id)
-            conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+            conn.execute("DELETE FROM free_inventory WHERE card_id = ?", (card_id,))
+            conn.execute("DELETE FROM deck_cards WHERE card_id = ?", (card_id,))
+            conn.execute("DELETE FROM holdings_card_orders WHERE card_id = ?", (card_id,))
 
     # ── 退标 ──────────────────────────────────────────────────────
 
@@ -2279,8 +2271,8 @@ class CardRepository:
                             INSERT INTO {cards_table}(
                                 source_key, product_name, product_code, card_code, card_name,
                                 card_type, detail, special_text, attribute, attribute_color, rarity, regulation,
-                                note, nickname, initial_quantity, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                                note, initial_quantity, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                             """,
                             (
                                 source_key,
@@ -2296,7 +2288,6 @@ class CardRepository:
                                 record["rarity"],
                                 record["regulation"],
                                 record["note"],
-                                record["nickname"],
                                 record["quantity"],
                             ),
                         )
@@ -2322,7 +2313,6 @@ class CardRepository:
                                 rarity = ?,
                                 regulation = ?,
                                 note = ?,
-                                nickname = ?,
                                 initial_quantity = ?,
                                 updated_at = CURRENT_TIMESTAMP
                             WHERE id = ?
@@ -2341,7 +2331,6 @@ class CardRepository:
                                 record["rarity"],
                                 record["regulation"],
                                 record["note"],
-                                record["nickname"],
                                 record["quantity"],
                                 card_id,
                             ),
@@ -2349,6 +2338,9 @@ class CardRepository:
                         if self._get_free_quantity(conn, card_id) <= 0:
                             self._set_free_quantity(conn, card_id, record["quantity"])
                         updated += 1
+                nicknames = self.load_nicknames_from_excel()
+                if nicknames:
+                    self._sync_nicknames_to_db(conn, nicknames)
             return {
                 "created": created,
                 "updated": updated,
@@ -3187,7 +3179,8 @@ def format_card_display_code(product_code: str, card_code: str, product_name: st
 
 
 def is_promo_product_code(product_code: str) -> bool:
-    return PROMO_PRODUCT_KEYWORD in normalize_text(product_code).upper()
+    code = normalize_text(product_code).upper()
+    return any(keyword in code for keyword in PROMO_PRODUCT_KEYWORDS)
 
 
 def build_promo_candy_alias(product_name: str, card_name: str) -> str:
@@ -3689,7 +3682,6 @@ def row_to_record(values: tuple[Any, ...], index_map: dict[str, int]) -> dict[st
         "regulation": get("赛制"),
         "quantity": max(quantity, 0),
         "note": get("备注"),
-        "nickname": "",
     }
     return record
 

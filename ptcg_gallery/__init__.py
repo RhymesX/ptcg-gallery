@@ -127,7 +127,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     repository.set_init_admin_pass(app.config["INIT_ADMIN_PASS"])
     if not database_exists:
         repository.ensure_default_decks()
-    repository.ensure_default_catalog(app.config["DEFAULT_EXCEL_PATH"])
+    if repository.ensure_default_catalog(app.config["DEFAULT_EXCEL_PATH"]) is None:
+        # 首次导入卡表时会同步昵称，已有卡表则在启动时同步。
+        repository.reload_nicknames()
     app.config["REPOSITORY"] = repository
 
     image_service = ImageService(paths.data_dir)
@@ -923,12 +925,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if not session.get("is_admin"):
             return jsonify({"error": "无权操作"}), 403
         try:
-            nicknames = repository.load_nicknames_from_excel()
-            if nicknames:
-                repository.sync_nicknames_to_db(nicknames)
-                return jsonify({"ok": True, "count": len(nicknames)})
-            else:
-                return jsonify({"ok": False, "error": "未找到 nicknames.xlsx 或文件中无数据"}), 400
+            count = repository.reload_nicknames()
+            if count:
+                return jsonify({"ok": True, "count": count})
+            return jsonify({"ok": False, "error": "未找到 nicknames.xlsx 或文件中无数据"}), 400
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 500
 
