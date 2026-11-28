@@ -41,6 +41,7 @@ data/card_images_user/
 # 本地数据 / 运行产物
 data/**/*.db
 data/**/*.xlsx
+!/data/nicknames.xlsx
 data/**/*.csv
 data/**/*.json
 !data/.gitkeep
